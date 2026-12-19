@@ -2,6 +2,7 @@ import json
 import math
 import os
 import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import folium
@@ -13,6 +14,8 @@ from streamlit_folium import st_folium
 # --- INSTÄLLNINGAR ---
 ROUNDS_PER_GAME = 10
 LEADERBOARD_FILE = "leaderboard.json"
+GRID_SIZE = 5                 # Delar upp området i 5x5 = 25 delområden för äkta slump
+IMAGES_PER_CELL = 35          # Antal bilder som hämtas per småruta
 
 # Alla områden med anpassad storlek, zoom och poängskala
 # bbox-format: "min_lon,min_lat,max_lon,max_lat"
@@ -24,7 +27,7 @@ AREAS = {
         "zoom": 13,
         "perfect_radius_m": 25,
         "decay_meters": 600,
-        "min_distance_m": 180,
+        "min_distance_m": 350,
     },
     "Hela Helsingborg": {
         "description": "Från Råå i söder till Maria Park & Pålsjö i norr",
@@ -33,7 +36,7 @@ AREAS = {
         "zoom": 12,
         "perfect_radius_m": 50,
         "decay_meters": 1500,
-        "min_distance_m": 400,
+        "min_distance_m": 700,
     },
     "Norra Helsingborg": {
         "description": "Tågaborg, Pålsjö, Maria Park, Sofiero, Laröd & Hittarp",
@@ -42,7 +45,7 @@ AREAS = {
         "zoom": 12,
         "perfect_radius_m": 35,
         "decay_meters": 900,
-        "min_distance_m": 250,
+        "min_distance_m": 450,
     },
     "Södra Helsingborg": {
         "description": "Planteringen, Elineberg, Miatorp, Ramlösa & Råå",
@@ -51,7 +54,7 @@ AREAS = {
         "zoom": 13,
         "perfect_radius_m": 35,
         "decay_meters": 900,
-        "min_distance_m": 250,
+        "min_distance_m": 450,
     },
 }
 
@@ -99,25 +102,26 @@ def format_distance(distance_m: float) -> str:
     return f"{distance_m / 1000:.2f} km"
 
 
-# --- MAPILLARY API ---
-@st.cache_data(ttl=1800, show_spinner="Hämtar gatubilder från Helsingborg...")
-def fetch_area_pool(token: str, bbox: str) -> list[dict]:
-    """Hämtar en pool med upp till 1000 gatubilder inom valt område från Mapillary."""
+# --- MAPILLARY API (RUTNÄT FÖR MAXIMAL SPRIDNING) ---
+def _fetch_single_cell(token: str, cell_bbox: str, cell_id: tuple[int, int]) -> list[dict]:
+    """Hämtar ett mindre urval bilder från en enskild ruta i rutnätet."""
     url = "https://graph.mapillary.com/images"
     params = {
-        "bbox": bbox,
+        "bbox": cell_bbox,
         "fields": "id,geometry,computed_geometry,thumb_1024_url,thumb_2048_url,sequence",
-        "limit": 1000,
+        "limit": IMAGES_PER_CELL,
     }
     headers = {"Authorization": f"OAuth {token.strip()}"}
 
-    resp = requests.get(url, params=params, headers=headers, timeout=20)
-    if resp.status_code != 200:
+    resp = requests.get(url, params=params, headers=headers, timeout=15)
+    if resp.status_code in (401, 403):
         try:
             err_msg = resp.json().get("error", {}).get("message", resp.text)
         except Exception:
             err_msg = resp.text
         raise RuntimeError(f"Mapillary API-fel ({resp.status_code}): {err_msg}")
+    if resp.status_code != 200:
+        return []
 
     raw_items = resp.json().get("data", [])
     images = []
@@ -132,36 +136,109 @@ def fetch_area_pool(token: str, bbox: str) -> list[dict]:
                 "lat": float(lat),
                 "lon": float(lon),
                 "thumb_url": item.get("thumb_1024_url") or item.get("thumb_2048_url"),
-                "sequence": item.get("sequence", ""),
+                "sequence": str(item.get("sequence", "")),
+                "cell": cell_id,
             }
         )
     return images
 
 
-def pick_spread_rounds(pool: list[dict], count: int, min_distance_m: int) -> list[dict]:
-    """Slumpar fram 10 bilder med bra spridning inom det valda området."""
-    candidates = pool.copy()
-    random.shuffle(candidates)
+@st.cache_data(ttl=1800, show_spinner="Hämtar utspridda gatubilder från hela området...")
+def fetch_area_pool(token: str, bbox: str) -> list[dict]:
+    """Delar upp området i 5x5 rutor och hämtar bilder parallellt från varje delområde."""
+    min_lon, min_lat, max_lon, max_lat = [float(x) for x in bbox.split(",")]
+    lon_step = (max_lon - min_lon) / GRID_SIZE
+    lat_step = (max_lat - min_lat) / GRID_SIZE
 
-    chosen = []
-    for img in candidates:
+    cells = []
+    for row in range(GRID_SIZE):
+        for col in range(GRID_SIZE):
+            c_min_lon = min_lon + col * lon_step
+            c_max_lon = min_lon + (col + 1) * lon_step
+            c_min_lat = min_lat + row * lat_step
+            c_max_lat = min_lat + (row + 1) * lat_step
+            cell_bbox = f"{c_min_lon:.6f},{c_min_lat:.6f},{c_max_lon:.6f},{c_max_lat:.6f}"
+            cells.append(((row, col), cell_bbox))
+
+    all_images = []
+    seen_ids = set()
+    auth_error = None
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = {
+            executor.submit(_fetch_single_cell, token, c_bbox, c_id): c_id
+            for c_id, c_bbox in cells
+        }
+        for future in as_completed(futures):
+            try:
+                cell_imgs = future.result()
+                for img in cell_imgs:
+                    if img["id"] not in seen_ids:
+                        seen_ids.add(img["id"])
+                        all_images.append(img)
+            except RuntimeError as err:
+                auth_error = err
+            except Exception:
+                continue
+
+    if not all_images and auth_error:
+        raise auth_error
+
+    return all_images
+
+
+def pick_spread_rounds(pool: list[dict], count: int, min_distance_m: int) -> list[dict]:
+    """Slumpar fram 10 bilder från olika rutor, olika sekvenser och med bra avstånd."""
+    by_cell: dict[tuple[int, int], list[dict]] = {}
+    for img in pool:
+        by_cell.setdefault(img["cell"], []).append(img)
+
+    cell_keys = list(by_cell.keys())
+    random.shuffle(cell_keys)
+    for k in cell_keys:
+        random.shuffle(by_cell[k])
+
+    chosen: list[dict] = []
+    used_ids: set[str] = set()
+    used_seqs: set[str] = set()
+
+    def is_far_enough(candidate: dict, dist_req: float) -> bool:
+        return all(
+            haversine_meters(candidate["lat"], candidate["lon"], c["lat"], c["lon"]) >= dist_req
+            for c in chosen
+        )
+
+    # Steg 1: Max 1 bild per småruta, ny kamerasekvens och fullt minsta avstånd
+    for k in cell_keys:
         if len(chosen) >= count:
             break
-        if all(
-            haversine_meters(img["lat"], img["lon"], c["lat"], c["lon"]) >= min_distance_m
-            for c in chosen
-        ):
-            chosen.append(img)
+        for img in by_cell[k]:
+            seq = img.get("sequence", "")
+            if seq and seq in used_seqs:
+                continue
+            if is_far_enough(img, min_distance_m):
+                chosen.append(img)
+                used_ids.add(img["id"])
+                if seq:
+                    used_seqs.add(seq)
+                break
 
-    if len(chosen) < count:
-        chosen_ids = {c["id"] for c in chosen}
-        for img in candidates:
+    # Steg 2: Fyll på från hela poolen (fortfarande olika rutor/sekvenser i första hand)
+    all_shuffled = pool.copy()
+    random.shuffle(all_shuffled)
+    for dist_req in (min_distance_m, min_distance_m * 0.5, 0):
+        if len(chosen) >= count:
+            break
+        for img in all_shuffled:
             if len(chosen) >= count:
                 break
-            if img["id"] not in chosen_ids:
+            if img["id"] in used_ids:
+                continue
+            if is_far_enough(img, dist_req):
                 chosen.append(img)
-                chosen_ids.add(img["id"])
+                used_ids.add(img["id"])
 
+    random.shuffle(chosen)
     return chosen
 
 
@@ -377,7 +454,6 @@ else:
                 location=area_cfg["center"],
                 zoom_start=area_cfg["zoom"],
             )
-            # Rita ut en diskret ram för det valda spelområdet
             folium.Rectangle(
                 bounds=parse_bbox_bounds(area_cfg["bbox"]),
                 color="#3388ff",
