@@ -12,16 +12,48 @@ from streamlit_folium import st_folium
 
 # --- INSTÄLLNINGAR ---
 ROUNDS_PER_GAME = 10
-PERFECT_RADIUS_M = 50         # Inom 50 meter = 5 000 poäng
-DECAY_METERS = 1800           # Anpassat för Helsingborgs storlek
-MIN_DISTANCE_BETWEEN_M = 400  # Sprider ut de 10 bilderna över hela stan
 LEADERBOARD_FILE = "leaderboard.json"
 
-HELSINGBORG_CENTER = [56.0465, 12.6945]
-# Sökruta över Helsingborg (Råå, Planteringen, Centrum, Oceanhamnen, Tågaborg,
-# Olympia, Ramlösa, Dalhem, Drottninghög, Maria Park, Pålsjö m.m.)
-# Area = 0.09 * 0.09 = 0.0081 kv.grader (under Mapillarys maxgräns på 0.01)
-HELSINGBORG_BBOX = "12.670,55.995,12.760,56.085"
+# Alla områden med anpassad storlek, zoom och poängskala
+# bbox-format: "min_lon,min_lat,max_lon,max_lat"
+AREAS = {
+    "Centrala stan": {
+        "description": "Centrum, Oceanhamnen, Söder, Tågaborg, Olympia & Slottshöjden",
+        "bbox": "12.680,56.030,12.725,56.063",
+        "center": [56.0465, 12.7000],
+        "zoom": 13,
+        "perfect_radius_m": 25,
+        "decay_meters": 600,
+        "min_distance_m": 180,
+    },
+    "Hela Helsingborg": {
+        "description": "Från Råå i söder till Maria Park & Pålsjö i norr",
+        "bbox": "12.670,55.995,12.760,56.085",
+        "center": [56.0440, 12.7100],
+        "zoom": 12,
+        "perfect_radius_m": 50,
+        "decay_meters": 1500,
+        "min_distance_m": 400,
+    },
+    "Norra Helsingborg": {
+        "description": "Tågaborg, Pålsjö, Maria Park, Sofiero, Laröd & Hittarp",
+        "bbox": "12.640,56.055,12.725,56.098",
+        "center": [56.0760, 12.6820],
+        "zoom": 12,
+        "perfect_radius_m": 35,
+        "decay_meters": 900,
+        "min_distance_m": 250,
+    },
+    "Södra Helsingborg": {
+        "description": "Planteringen, Elineberg, Miatorp, Ramlösa & Råå",
+        "bbox": "12.700,55.995,12.765,56.035",
+        "center": [56.0150, 12.7320],
+        "zoom": 13,
+        "perfect_radius_m": 35,
+        "decay_meters": 900,
+        "min_distance_m": 250,
+    },
+}
 
 
 def get_saved_token() -> str:
@@ -32,6 +64,12 @@ def get_saved_token() -> str:
     except Exception:
         pass
     return os.environ.get("MAPILLARY_TOKEN", "").strip()
+
+
+def parse_bbox_bounds(bbox_str: str) -> list[list[float]]:
+    """Omvandlar bbox-sträng till [[min_lat, min_lon], [max_lat, max_lon]] för Folium."""
+    min_lon, min_lat, max_lon, max_lat = [float(x) for x in bbox_str.split(",")]
+    return [[min_lat, min_lon], [max_lat, max_lon]]
 
 
 # --- AVSTÅND & POÄNG ---
@@ -48,10 +86,10 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
     return 2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def calculate_score(distance_m: float) -> int:
-    if distance_m <= PERFECT_RADIUS_M:
+def calculate_score(distance_m: float, perfect_radius_m: int, decay_meters: int) -> int:
+    if distance_m <= perfect_radius_m:
         return 5000
-    raw_score = 5000 * math.exp(-(distance_m - PERFECT_RADIUS_M) / DECAY_METERS)
+    raw_score = 5000 * math.exp(-(distance_m - perfect_radius_m) / decay_meters)
     return max(0, min(5000, round(raw_score)))
 
 
@@ -63,11 +101,11 @@ def format_distance(distance_m: float) -> str:
 
 # --- MAPILLARY API ---
 @st.cache_data(ttl=1800, show_spinner="Hämtar gatubilder från Helsingborg...")
-def fetch_helsingborg_pool(token: str) -> list[dict]:
-    """Hämtar en pool med upp till 1000 gatubilder inom Helsingborg från Mapillary."""
+def fetch_area_pool(token: str, bbox: str) -> list[dict]:
+    """Hämtar en pool med upp till 1000 gatubilder inom valt område från Mapillary."""
     url = "https://graph.mapillary.com/images"
     params = {
-        "bbox": HELSINGBORG_BBOX,
+        "bbox": bbox,
         "fields": "id,geometry,computed_geometry,thumb_1024_url,thumb_2048_url,sequence",
         "limit": 1000,
     }
@@ -100,8 +138,8 @@ def fetch_helsingborg_pool(token: str) -> list[dict]:
     return images
 
 
-def pick_spread_rounds(pool: list[dict], count: int) -> list[dict]:
-    """Slumpar fram 10 bilder som ligger minst 400 m ifrån varandra."""
+def pick_spread_rounds(pool: list[dict], count: int, min_distance_m: int) -> list[dict]:
+    """Slumpar fram 10 bilder med bra spridning inom det valda området."""
     candidates = pool.copy()
     random.shuffle(candidates)
 
@@ -110,7 +148,7 @@ def pick_spread_rounds(pool: list[dict], count: int) -> list[dict]:
         if len(chosen) >= count:
             break
         if all(
-            haversine_meters(img["lat"], img["lon"], c["lat"], c["lon"]) >= MIN_DISTANCE_BETWEEN_M
+            haversine_meters(img["lat"], img["lon"], c["lat"], c["lon"]) >= min_distance_m
             for c in chosen
         ):
             chosen.append(img)
@@ -128,35 +166,42 @@ def pick_spread_rounds(pool: list[dict], count: int) -> list[dict]:
 
 
 # --- LEDARTAVLA ---
-def load_leaderboard() -> list[dict]:
+def load_leaderboard(area_name: str | None = None) -> list[dict]:
     if not os.path.exists(LEADERBOARD_FILE):
         return []
     try:
         with open(LEADERBOARD_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return sorted(data, key=lambda x: x["score"], reverse=True)
     except (json.JSONDecodeError, OSError):
         return []
 
+    if area_name:
+        data = [entry for entry in data if entry.get("area", "Hela Helsingborg") == area_name]
 
-def save_to_leaderboard(name: str, score: int) -> None:
-    board = load_leaderboard()
+    return sorted(data, key=lambda x: x["score"], reverse=True)
+
+
+def save_to_leaderboard(name: str, score: int, area_name: str) -> None:
+    board = load_leaderboard(area_name=None)
     board.append(
         {
             "name": name.strip() or "Anonym",
             "score": score,
+            "area": area_name,
             "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
         }
     )
     board.sort(key=lambda x: x["score"], reverse=True)
     with open(LEADERBOARD_FILE, "w", encoding="utf-8") as f:
-        json.dump(board[:50], f, ensure_ascii=False, indent=2)
+        json.dump(board[:200], f, ensure_ascii=False, indent=2)
 
 
-def start_new_game(pool: list[dict]) -> None:
+def start_new_game(pool: list[dict], area_name: str) -> None:
+    cfg = AREAS[area_name]
     count = min(ROUNDS_PER_GAME, len(pool))
     st.session_state.game_id = st.session_state.get("game_id", 0) + 1
-    st.session_state.rounds = pick_spread_rounds(pool, count)
+    st.session_state.active_area = area_name
+    st.session_state.rounds = pick_spread_rounds(pool, count, cfg["min_distance_m"])
     st.session_state.current_round = 0
     st.session_state.total_score = 0
     st.session_state.guess_coords = None
@@ -172,24 +217,43 @@ saved_token = get_saved_token()
 if "token" not in st.session_state:
     st.session_state.token = saved_token
 
+area_names = list(AREAS.keys())
+if "selected_area" not in st.session_state:
+    st.session_state.selected_area = area_names[0]  # "Centrala stan"
+
 # --- SIDOPANEL ---
 with st.sidebar:
-    st.header("🏆 Ledartavla")
-    leaderboard = load_leaderboard()
+    st.header("🗺️ Välj område")
+    chosen_area = st.selectbox(
+        "Spelområde",
+        options=area_names,
+        index=area_names.index(st.session_state.selected_area),
+        label_visibility="collapsed",
+    )
+
+    if chosen_area != st.session_state.selected_area:
+        st.session_state.selected_area = chosen_area
+        st.session_state.pop("rounds", None)
+        st.rerun()
+
+    area_cfg = AREAS[st.session_state.selected_area]
+    st.caption(area_cfg["description"])
+    st.caption(
+        f"**Poängregler:** {ROUNDS_PER_GAME} bilder. "
+        f"Inom **{area_cfg['perfect_radius_m']} m** ger 5 000 p "
+        f"(max {ROUNDS_PER_GAME * 5000:,} p)."
+    )
+
+    st.divider()
+    st.header(f"🏆 Topplista ({st.session_state.selected_area})")
+    leaderboard = load_leaderboard(area_name=st.session_state.selected_area)
     if leaderboard:
         for i, entry in enumerate(leaderboard[:15], start=1):
             medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
             st.markdown(f"**{medal} {entry['name']}** — `{entry['score']:,} p`")
     else:
-        st.caption("Inga resultat sparade ännu. Bli den första!")
+        st.caption("Inga resultat i detta område ännu. Bli den första!")
 
-    st.divider()
-    st.caption(
-        f"**Regler:** {ROUNDS_PER_GAME} slumpade gatubilder i Helsingborg. "
-        f"Inom {PERFECT_RADIUS_M} m ger 5 000 p. Maxpoäng: {ROUNDS_PER_GAME * 5000:,} p."
-    )
-
-    # Visas bara om ingen nyckel är inlagd i Streamlit Secrets
     if not saved_token:
         st.divider()
         st.subheader("🔑 Mapillary-nyckel")
@@ -205,14 +269,14 @@ with st.sidebar:
             st.rerun()
 
 # --- HUVUDVY ---
-st.title("📍 HelsingborgGuessr")
+st.title(f"📍 HelsingborgGuessr — {st.session_state.selected_area}")
 
 if not st.session_state.token:
     st.info("Lägg in din Mapillary-nyckel i Streamlit Secrets (eller i sidopanelen) för att starta spelet.")
     st.stop()
 
 try:
-    image_pool = fetch_helsingborg_pool(st.session_state.token)
+    image_pool = fetch_area_pool(st.session_state.token, area_cfg["bbox"])
 except Exception as e:
     st.error(f"Kunde inte hämta bilder från Mapillary.\n\n`{e}`")
     st.stop()
@@ -222,12 +286,13 @@ if not image_pool:
     st.stop()
 
 with st.sidebar:
+    st.divider()
     if st.button("🔄 Ny omgång (10 nya platser)", use_container_width=True):
-        start_new_game(image_pool)
+        start_new_game(image_pool, st.session_state.selected_area)
         st.rerun()
 
-if "rounds" not in st.session_state:
-    start_new_game(image_pool)
+if "rounds" not in st.session_state or st.session_state.get("active_area") != st.session_state.selected_area:
+    start_new_game(image_pool, st.session_state.selected_area)
 
 total_rounds = len(st.session_state.rounds)
 
@@ -242,11 +307,15 @@ if st.session_state.current_round >= total_rounds:
         with st.form("save_score_form"):
             player_name = st.text_input("Ditt namn till ledartavlan", max_chars=25)
             if st.form_submit_button("💾 Spara resultat", type="primary"):
-                save_to_leaderboard(player_name, st.session_state.total_score)
+                save_to_leaderboard(
+                    player_name,
+                    st.session_state.total_score,
+                    st.session_state.selected_area,
+                )
                 st.session_state.score_saved = True
                 st.rerun()
     else:
-        st.success("Ditt resultat är sparat på ledartavlan!")
+        st.success(f"Ditt resultat är sparat på topplistan för {st.session_state.selected_area}!")
 
     st.markdown("### Dina gissningar")
     st.table(
@@ -261,7 +330,7 @@ if st.session_state.current_round >= total_rounds:
     )
 
     if st.button("🎮 Spela en ny omgång", type="primary"):
-        start_new_game(image_pool)
+        start_new_game(image_pool, st.session_state.selected_area)
         st.rerun()
 
 # ==========================================
@@ -304,9 +373,20 @@ else:
     with col_map:
         if not st.session_state.round_submitted:
             st.subheader("Klicka på kartan för att gissa")
-            base_map = folium.Map(location=HELSINGBORG_CENTER, zoom_start=12)
-            fg = folium.FeatureGroup(name="Gissning")
+            base_map = folium.Map(
+                location=area_cfg["center"],
+                zoom_start=area_cfg["zoom"],
+            )
+            # Rita ut en diskret ram för det valda spelområdet
+            folium.Rectangle(
+                bounds=parse_bbox_bounds(area_cfg["bbox"]),
+                color="#3388ff",
+                weight=2,
+                fill=False,
+                dash_array="6",
+            ).add_to(base_map)
 
+            fg = folium.FeatureGroup(name="Gissning")
             if st.session_state.guess_coords:
                 fg.add_child(
                     folium.Marker(
@@ -342,7 +422,11 @@ else:
             ):
                 g_lat, g_lon = st.session_state.guess_coords
                 dist = haversine_meters(g_lat, g_lon, loc["lat"], loc["lon"])
-                pts = calculate_score(dist)
+                pts = calculate_score(
+                    dist,
+                    area_cfg["perfect_radius_m"],
+                    area_cfg["decay_meters"],
+                )
 
                 st.session_state.total_score += pts
                 st.session_state.history.append(
@@ -362,7 +446,7 @@ else:
             last = st.session_state.history[-1]
             guess, actual = last["guess"], last["actual"]
 
-            res_map = folium.Map(location=actual, zoom_start=14)
+            res_map = folium.Map(location=actual, zoom_start=15)
             folium.Marker(
                 location=guess,
                 tooltip="Din gissning",
